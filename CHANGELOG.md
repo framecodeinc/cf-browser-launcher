@@ -4,6 +4,15 @@ All notable changes to the "ColdFusion Browser Launcher" extension will be docum
 
 ---
  
+## [1.1.8] - 2026-12-16
+
+### Fixed
+
+- Debugging in a chosen browser works again with Adobe ColdFusion Builder 1.0.896, which keeps the
+  RDS password in secure storage. Before, the debugger failed with "Unable to authenticate on RDS server".
+- The message shown when no browser is opened by the debugger now points to the "Adobe ColdFusion"
+  output channel instead of blaming the browser redirection.
+
 ## [1.1.7] - 2026-10-29
  
 ### Added

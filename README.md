@@ -199,7 +199,7 @@ Override when needed:
 To **debug** you also need:
 
 - The [Adobe ColdFusion Builder extension](https://marketplace.visualstudio.com/search?term=ColdFusion%20Builder&target=VSCode)
-  for VS Code installed. This extension was built and tested against version **1.0.880**.
+  for VS Code installed. This extension was built against version **1.0.880** and tested with **1.0.896**.
 - Debugging enabled on your ColdFusion server (see Adobe's guide linked above).
 - Your CF project open in the workspace.
 
@@ -215,9 +215,11 @@ Error messages also have a **Show Log** button.
 - **The breakpoint is only hit after closing the browser (Linux)** — that is Adobe's debugger waiting
   for the browser to close. It doesn't happen with the debug options of this extension; if it does,
   open **Show Log** and check that it says the page was opened without waiting.
-- **"the browser launch could not be redirected"** — the Adobe debugger is probably different
-  from the version this extension was tested with. The log shows the installed version. The
-  run options keep working; please open an issue.
+- **"no browser was opened by the debugger"** — nothing opened the page within 30 seconds. Open the
+  **Adobe ColdFusion** output channel: most often Adobe's debugger failed earlier (for example, an
+  RDS authentication error; check the RDS password of the server in Adobe's server settings). If there
+  are no errors there, the Adobe debugger may differ from the version this extension was tested with
+  (the log shows the installed version); the run options keep working, so please open an issue.
 - **Adobe asks you to select the project** — the file's project isn't in your workspace folders.
   Pick it once; the extension remembers it.
 

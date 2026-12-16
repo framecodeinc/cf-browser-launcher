@@ -4,7 +4,9 @@
  *
  * Adobe's debugger always opens the operating system's default browser. For another browser, a
  * debug session of this extension's own type ({@link BROWSER_DEBUG_TYPE}) runs Adobe's adapter
- * through `adapterWrapper.ts`, which redirects that one step. This module also finds the ColdFusion
+ * through `adapterWrapper.ts`, which redirects that one step. Adobe prepares the launch settings
+ * first (including the RDS password, which its extension keeps in secure storage), and this
+ * extension reuses them. This module also finds the ColdFusion
  * project of the file (so Adobe's "select project" prompt isn't needed), remembers projects, keeps a
  * short log and reports problems to the user.
  *
@@ -30,7 +32,7 @@ export const BROWSER_DEBUG_TYPE = 'cfbl-cfml-debugger';
  * The version of the Adobe ColdFusion Builder extension this feature was built and tested against.
  * Other versions may work, but Adobe could change how its debugger opens the browser.
  */
-const TESTED_ADOBE_VERSION = '1.0.880';
+const TESTED_ADOBE_VERSION = '1.0.896';
 
 /** How often (ms) the wrapper's status file is checked. */
 const STATUS_POLL_MS = 400;
@@ -340,19 +342,73 @@ function watchBrowserLaunch(statusFile: string, fileName: string, browser?: Brow
     if (Date.now() - startedAt > NOT_INTERCEPTED_TIMEOUT_MS) {
       finish();
       showError(
-        `Debug: the browser launch could not be ${browser ? `redirected to ${label}` : 'adjusted'}. ` +
-          "Adobe's debugger may have changed; the system default browser may have opened instead. " +
+        `Debug: no browser was opened by the debugger within ${NOT_INTERCEPTED_TIMEOUT_MS / 1000} seconds. ` +
+          "Check the 'Adobe ColdFusion' output channel for errors; if there are none, Adobe's debugger " +
+          'may have changed how it opens the browser, and the system default browser may have opened instead. ' +
           `(Adobe ColdFusion Builder extension ${getAdobeVersion()}; tested with ${TESTED_ADOBE_VERSION}.)`
       );
     }
   }, STATUS_POLL_MS);
 }
 
+/** Key of the launch setting that marks a session whose only purpose is to let Adobe prepare it. */
+const CAPTURE_KEY = 'cfblCapture';
+
+/** Waiting captures, by id: called with the launch settings once Adobe has prepared them. */
+const pendingCaptures = new Map<string, (config: vscode.DebugConfiguration) => void>();
+
+/** The provider that receives the settings Adobe prepared; registered on first use. */
+let captureProvider: vscode.Disposable | undefined;
+
+/**
+ * Lets Adobe prepare the launch settings of a debug session and returns them.
+ *
+ * Adobe's extension fills in the launch settings of its own debug type (project, RDS password from
+ * its secure storage, asking the user when needed). This extension can't read that storage, so it
+ * starts a session of Adobe's type that carries a marker, collects the prepared settings in a
+ * provider that runs right after Adobe's, and cancels that session before an adapter starts.
+ *
+ * @param folder - Workspace folder of the file, if any.
+ * @param config - Launch settings, as for Adobe's debug type.
+ * @returns The settings Adobe prepared, or `undefined` if the user cancelled or Adobe failed.
+ */
+async function prepareWithAdobe(
+  folder: vscode.WorkspaceFolder | undefined,
+  config: vscode.DebugConfiguration
+): Promise<vscode.DebugConfiguration | undefined> {
+  // Registered now (not on activation) so it runs after the provider of Adobe's extension.
+  captureProvider ??= vscode.debug.registerDebugConfigurationProvider(ADOBE_DEBUG_TYPE, {
+    resolveDebugConfigurationWithSubstitutedVariables: (_folder, resolved) => {
+      const id = resolved[CAPTURE_KEY];
+      const done = typeof id === 'string' ? pendingCaptures.get(id) : undefined;
+      if (!done) {
+        return resolved;
+      }
+      pendingCaptures.delete(id as string);
+      done({ ...resolved });
+      return undefined; // Cancels this session; the real one starts with this extension's type.
+    }
+  });
+
+  const id = `${process.pid}-${Date.now()}`;
+  let prepared: vscode.DebugConfiguration | undefined;
+  pendingCaptures.set(id, (result) => {
+    prepared = result;
+  });
+  try {
+    await vscode.debug.startDebugging(folder, { ...config, [CAPTURE_KEY]: id });
+  } finally {
+    pendingCaptures.delete(id);
+  }
+  return prepared;
+}
+
 /**
  * Starts a debug session for a file.
  *
  * Finds the file's project so Adobe doesn't ask for it (falling back to Adobe's own prompt), then
- * starts Adobe's debugger directly (system default browser) or this extension's type (chosen browser).
+ * starts Adobe's debugger; for a chosen browser (or on Linux) the session carries `cfbl*` settings
+ * that make this extension supply the adapter, run through the wrapper.
  *
  * @param target - The `.cfm` or `.cfc` file to debug.
  * @param browser - The browser to open the page in; omit to use the operating system's default.
@@ -418,12 +474,9 @@ async function startDebug(target: vscode.Uri, browser?: BrowserChoice): Promise<
     await vscode.window.showTextDocument(target, { preview: true });
   }
 
-  const statusFile = useWrapper
-    ? path.join(os.tmpdir(), `cfbl-debug-${process.pid}-${Date.now()}.status`)
-    : '';
-
-  const config: vscode.DebugConfiguration = {
-    type: useWrapper ? BROWSER_DEBUG_TYPE : ADOBE_DEBUG_TYPE,
+  const folder = vscode.workspace.getWorkspaceFolder(target);
+  let config: vscode.DebugConfiguration = {
+    type: ADOBE_DEBUG_TYPE,
     request: 'launch',
     name: browser ? `CFML Debug (${capitalize(browser.key)})` : 'CFML Debug',
     program: target.fsPath,
@@ -433,21 +486,33 @@ async function startDebug(target: vscode.Uri, browser?: BrowserChoice): Promise<
   };
 
   if (useWrapper) {
+    log(
+      `Adobe ColdFusion Builder extension ${getAdobeVersion()} (tested with ${TESTED_ADOBE_VERSION}).`
+    );
+    const prepared = await prepareWithAdobe(folder, config);
+    if (!prepared) {
+      log('Adobe did not prepare the debug session (cancelled or failed).');
+      showError(
+        `The debug session for '${fileName}' could not be prepared. ` +
+          "See the 'Adobe ColdFusion' output channel for details."
+      );
+      return;
+    }
+    if (typeof prepared.rdsPassword !== 'string') {
+      log("Adobe's extension did not add the RDS password; the debugger may fail to authenticate.");
+    }
+
+    const statusFile = path.join(os.tmpdir(), `cfbl-debug-${process.pid}-${Date.now()}.status`);
+    config = { ...prepared, type: BROWSER_DEBUG_TYPE, cfblStatusFile: statusFile };
+    delete config[CAPTURE_KEY];
     if (browser) {
       config.cfblBrowserPath = browser.path;
     } else {
       config.cfblSystemDefault = true;
     }
-    config.cfblStatusFile = statusFile;
     watchBrowserLaunch(statusFile, fileName, browser);
   }
 
-  const folder = vscode.workspace.getWorkspaceFolder(target);
-  if (useWrapper) {
-    log(
-      `Adobe ColdFusion Builder extension ${getAdobeVersion()} (tested with ${TESTED_ADOBE_VERSION}).`
-    );
-  }
   log(
     `Debug '${fileName}' in ${browser ? capitalize(browser.key) : 'the system default browser'}.`
   );
@@ -494,6 +559,7 @@ export function registerDebugLauncher(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand('cfBrowserLauncher.showLog', showLog),
 
     { dispose: () => channel?.dispose() },
+    { dispose: () => captureProvider?.dispose() },
 
     vscode.commands.registerCommand('cfBrowserLauncher.forgetProjects', async () => {
       await state?.update(REMEMBERED_KEY, undefined);
